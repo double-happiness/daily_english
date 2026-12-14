@@ -65,6 +65,48 @@ todays_file() { compgen -G "$LEARN_DIR/${TARGET_DATE}_Day*.md" | head -n 1 || tr
 
 sentence_count() { grep -cE '^### [0-9]+\. ' "$1" || true; }
 
+daily_file_count() { { compgen -G "$LEARN_DIR/20*_Day*.md" || true; } | wc -l | tr -d ' '; }
+
+# 12 周计划（见 00_课程表.md）：Day 1–84，每 7 天的最后一天是周复习日，Day 85 起是复习轮
+PLAN_DAYS=84
+WEEK_LENGTH=7
+
+# 第 N 天的类型：新句日 / 周复习日 / 复习轮。提示词里直接用这个结果，不让模型自己算
+day_type_of() {
+  local day="$1"
+  if ((day > PLAN_DAYS)); then
+    echo "复习轮"
+  elif ((day % WEEK_LENGTH == 0)); then
+    echo "周复习日"
+  else
+    echo "新句日"
+  fi
+}
+
+# 当天应有的 `### N.` 句数：新句日 10 句（Day 1–6 是旧版 20 句），复习日没有新句
+expected_sentences() {
+  local day="$1"
+  if [[ "$(day_type_of "$day")" != "新句日" ]]; then
+    echo 0
+  elif ((day <= 6)); then
+    echo 20
+  else
+    echo 10
+  fi
+}
+
+# 复习轮当天复习哪两天：Day 1–84 里的新句日共 72 天，按顺序每天取两天，取完再从头来
+cycle_days_of() {
+  local day="$1" per_week content_days round first second
+  per_week=$((WEEK_LENGTH - 1))
+  content_days=$((PLAN_DAYS - PLAN_DAYS / WEEK_LENGTH))
+  round=$((day - PLAN_DAYS - 1))
+  first=$(((2 * round) % content_days))
+  second=$(((2 * round + 1) % content_days))
+  # 第 i 个新句日（从 0 数）是 Day i + i/6 + 1，跳过每周的复习日
+  echo "Day $((first + first / per_week + 1)) 和 Day $((second + second / per_week + 1))"
+}
+
 # 带超时运行命令，超时返回 124。看门狗每 5 秒对一次墙上时间（date），不依赖 sleep 计时：
 # 系统睡眠期间 sleep 的计时可能暂停，按墙上时间算，唤醒后几秒内就能发现已经超时。
 # 超时先发 TERM，10 秒后还没退出再发 KILL。
@@ -190,7 +232,7 @@ ensure_audio() {
 # 当天文件如果还没进版本库，校验通过后单独提交（只 add 这个文件和当天的音频）；
 # 文件已经提交过、音频是后来补上的，就把音频和更新了"今日音频"小节的文件再单独提交一次
 commit_todays_file() {
-  local file="$1" name day topic level count path audio_line=""
+  local file="$1" name day topic level count expected day_type total summary check_line path audio_line=""
   local audio_paths=()
   name="$(basename "$file")"
   # 文件名形如 2026-11-24_Day02_站会入门.md
@@ -219,9 +261,17 @@ EOF
     return 0
   fi
 
+  # 天数要接得上：当天文件是目录里最新的一份，DayNN 应该等于每日文件总数（复习引用和课程进度都靠它）
+  total="$(daily_file_count)"
+  if ((10#$day != total)); then
+    fail "$name 的天数是 Day ${day}，按已有文件应该是 Day ${total}，未提交，请检查后手动处理"
+  fi
+
   count="$(sentence_count "$file")"
-  if [[ "$count" != "20" ]]; then
-    fail "$name 有 $count 句，不是 20 句，未提交，请检查后手动提交"
+  expected="$(expected_sentences $((10#$day)))"
+  day_type="$(day_type_of $((10#$day)))"
+  if [[ "$count" != "$expected" ]]; then
+    fail "$name 是${day_type}，应有 $expected 句，实际 $count 句，未提交，请检查后手动提交"
   fi
 
   level="$(grep -m1 -oE 'L[0-9]+ [^*（]+' "$file" || echo '未标注')"
@@ -230,15 +280,22 @@ EOF
   else
     audio_line="- 音频：这次没生成，稍后自动重试并单独提交"
   fi
+  if ((expected > 0)); then
+    summary="$topic $expected 句"
+    check_line="已校验恰好 $expected 句"
+  else
+    summary="$topic"
+    check_line="${day_type}，已校验没有新句"
+  fi
 
   git add -- "$name" ${audio_paths[@]+"${audio_paths[@]}"}
   git commit -q -F - <<EOF
-docs(day$day): 新增 Day $day $topic 20 句
+docs(day$day): 新增 Day $day $summary
 
 - $(head -n 1 "$file" | sed -E 's/^# //')
 - 难度：$level
 $audio_line
-- 由 .bin/generate.sh 每日自动生成，已校验恰好 20 句
+- 由 .bin/generate.sh 每日自动生成，$check_line
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 EOF
@@ -422,6 +479,16 @@ fi
 prompt="$(<"$PROMPT_FILE")"
 prompt="${prompt//\{\{DATE\}\}/$TARGET_DATE}"
 prompt="${prompt//\{\{DIR\}\}/$LEARN_DIR}"
+# 今天是第几天、哪种日子由脚本算好传给模型（规则见 00_课程表.md），不让模型自己数
+next_day=$(($(daily_file_count) + 1))
+day_type="$(day_type_of "$next_day")"
+cycle_days="无"
+if [[ "$day_type" == "复习轮" ]]; then
+  cycle_days="$(cycle_days_of "$next_day")"
+fi
+prompt="${prompt//\{\{DAY_TYPE\}\}/$day_type}"
+prompt="${prompt//\{\{DAY\}\}/$next_day}"
+prompt="${prompt//\{\{CYCLE_DAYS\}\}/$cycle_days}"
 
 # 每天最多尝试 MAX_ATTEMPTS 次，避免一直失败时反复调用 claude
 attempts=0
@@ -442,7 +509,7 @@ if [[ -f "$LAST_ATTEMPT_FILE" ]]; then
   fi
 fi
 
-log "start generating for $TARGET_DATE in $LEARN_DIR"
+log "start generating for $TARGET_DATE in $LEARN_DIR (Day $next_day, $day_type)"
 date +%s >"$LAST_ATTEMPT_FILE"
 
 # 只放行读、搜、新建文件；不加载 MCP 服务，禁用 shell / 编辑 / 联网
@@ -468,5 +535,5 @@ generated="$(todays_file)"
 log "generated: $(basename "$generated") ($(sentence_count "$generated") sentences)"
 
 if sync_to_remote "$generated"; then
-  notify "今日 20 句已生成并推送：$(basename "$generated")"
+  notify "今日学习文件已生成并推送：$(basename "$generated")"
 fi
