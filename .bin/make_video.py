@@ -212,11 +212,11 @@ def header_of(md_path: Path) -> str:
 
 
 def video_name(md_path: Path) -> str:
-    """文件名就是 B站多 P 投稿时每一 P 的默认标题，例如 "Day 08 说进度.mp4"。"""
+    """文件名就是 B站多 P 投稿时每一 P 的默认标题：两位序号直接接主题，不带 Day、不留空格，例如 "08说进度.mp4"。"""
     match = re.match(r"^[\d-]+_Day(\d+)_(.+)\.md$", md_path.name)
     if not match:
         raise audio.SourceError(f"文件名不是 日期_DayNN_主题.md 格式：{md_path.name}")
-    return f"Day {match.group(1)} {match.group(2)}.mp4"
+    return f"{match.group(1)}{match.group(2)}.mp4"
 
 
 async def make_video(md_path: Path, output_dir: Path, fonts: Fonts) -> Path:
