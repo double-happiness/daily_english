@@ -1,3 +1,4 @@
 .logs/
 .DS_Store
 /错题本.md
+__pycache__/
