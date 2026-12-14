@@ -98,7 +98,16 @@ class Silence:
     seconds: float
 
 
-Segment = Path | Silence
+@dataclass(frozen=True)
+class Caption:
+    """字幕标记：不占时长、不进音频，只告诉 make_video.py 从这里开始屏幕上显示什么，直到下一个标记。"""
+
+    section: str
+    english: str = ""
+    chinese: str = ""
+
+
+Segment = Path | Silence | Caption
 
 
 def strip_markdown(text: str) -> str:
@@ -275,6 +284,8 @@ class AudioTools:
             list_file = Path(work_dir) / "list.txt"
             entries = []
             for segment in segments:
+                if isinstance(segment, Caption):
+                    continue
                 path = (
                     self.silence(segment.seconds)
                     if isinstance(segment, Silence)
@@ -380,6 +391,7 @@ async def build_shadow_track(
 ) -> list[Segment]:
     main_voice, review_voice = US_VOICES[day % 2], US_VOICES[(day + 1) % 2]
     segments: list[Segment] = [
+        Caption("跟读", chinese="每句先慢速，再正常速度，停顿的时候大声跟着说"),
         await speaker.say(
             f"Day {day}，跟读。每句先慢速，再正常速度，停顿的时候大声跟着说。",
             CHINESE_VOICE,
@@ -389,7 +401,8 @@ async def build_shadow_track(
 
     # 有新句时跟读新句；复习日没有新句，就把复习句当作跟读主体
     focus, extra_review = (new, review) if new else (review, [])
-    for sentence in focus:
+    for index, sentence in enumerate(focus, start=1):
+        segments.append(Caption(f"跟读 {index}/{len(focus)}", sentence.english, sentence.chinese))
         text = spoken(sentence.english, ENGLISH_SPOKEN_FORMS)
         slow = await speaker.say(text, main_voice, SLOW_RATE)
         normal = await speaker.say(text, main_voice)
@@ -398,10 +411,12 @@ async def build_shadow_track(
 
     if extra_review:
         segments += [
+            Caption("复习", chinese="听完跟着说一遍"),
             await speaker.say("复习。听完跟着说一遍。", CHINESE_VOICE),
             Silence(1.0),
         ]
-        for sentence in extra_review:
+        for index, sentence in enumerate(extra_review, start=1):
+            segments.append(Caption(f"复习 {index}/{len(extra_review)}", sentence.english, sentence.chinese))
             normal = await speaker.say(
                 spoken(sentence.english, ENGLISH_SPOKEN_FORMS), review_voice
             )
@@ -410,20 +425,26 @@ async def build_shadow_track(
     if new and day >= ACCENT_START_DAY:
         accent_voice = INDIAN_VOICES[day % 2]
         segments += [
+            Caption("口音听力", chinese="同样的句子，换成印度口音，只听不跟"),
             await speaker.say(
                 "口音听力。同样的句子，换成印度口音，只听不跟。", CHINESE_VOICE
             ),
             Silence(1.0),
         ]
-        for sentence in new:
+        for index, sentence in enumerate(new, start=1):
             segments += [
+                Caption(f"口音听力 {index}/{len(new)}", sentence.english, sentence.chinese),
                 await speaker.say(
                     spoken(sentence.english, ENGLISH_SPOKEN_FORMS), accent_voice
                 ),
                 Silence(1.2),
             ]
 
-    segments += [Silence(0.5), await speaker.say("跟读结束，下面是背诵。", CHINESE_VOICE)]
+    segments += [
+        Silence(0.5),
+        Caption("跟读", chinese="跟读结束，下面是背诵"),
+        await speaker.say("跟读结束，下面是背诵。", CHINESE_VOICE),
+    ]
     return segments
 
 
@@ -432,23 +453,32 @@ async def build_recall_track(
 ) -> list[Segment]:
     voice = US_VOICES[day % 2]
     segments: list[Segment] = [
+        Caption("背诵", chinese="先听中文，在停顿里说出英文，再听答案"),
         await speaker.say("背诵。先听中文，在停顿里说出英文，再听答案。", CHINESE_VOICE),
         Silence(1.0),
     ]
-    for sentence in sentences:
+    for index, sentence in enumerate(sentences, start=1):
+        label = f"背诵 {index}/{len(sentences)}"
         prompt = await speaker.say(
             spoken(sentence.chinese, CHINESE_SPOKEN_FORMS), CHINESE_VOICE
         )
         answer = await speaker.say(
             spoken(sentence.english, ENGLISH_SPOKEN_FORMS), voice
         )
+        # 先只显示中文，读到英文答案时才显示英文，不提前剧透
         segments += [
+            Caption(label, english="", chinese=sentence.chinese),
             prompt,
             pause_for_recall(tools.duration(answer)),
+            Caption(label, sentence.english, sentence.chinese),
             answer,
             Silence(1.5),
         ]
-    segments += [Silence(0.5), await speaker.say("今天的练习结束。", CHINESE_VOICE)]
+    segments += [
+        Silence(0.5),
+        Caption("背诵", chinese="今天的练习结束"),
+        await speaker.say("今天的练习结束。", CHINESE_VOICE),
+    ]
     return segments
 
 
@@ -457,6 +487,7 @@ def segments_seconds(segments: list[Segment], tools: AudioTools) -> float:
     return sum(
         round(segment.seconds, 1) if isinstance(segment, Silence) else tools.duration(segment)
         for segment in segments
+        if not isinstance(segment, Caption)
     )
 
 
