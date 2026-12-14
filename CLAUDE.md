@@ -20,7 +20,7 @@
 | `.bin/generate.sh` | 每日生成 → 校验天数和句数 → 生成音频 → 只提交当天文件和音频 → 推送 → 发微信 |
 | `.bin/prompt.md` | 生成用提示词（占位符 `{{DATE}}` `{{DIR}}` `{{DAY}}` `{{DAY_TYPE}}` `{{CYCLE_DAYS}}`，由脚本替换） |
 | `.bin/make_audio.py` | 读每日文件里的句子和（Day X 第 Y 句）复习引用，生成整段音频并写入"今日音频"小节 |
-| `.bin/make_video.py` | 把每日音频做成带同步字幕的视频（1280x720、约 3–6 MB），输出到 `video/NN主题.mp4`（例如 `08说进度.mp4`，不带 Day、不留空格），方便自己上传 B站；字幕时间轴来自 make_audio.py 片段里的 Caption 标记 |
+| `.bin/make_video.py` | 把每日音频做成带同步字幕的视频（1280x720、约 3–6 MB），输出到 `video/NN-主题.mp4`（例如 `08-说进度.mp4`，不带 Day、不留空格），方便自己上传 B站；字幕时间轴来自 make_audio.py 片段里的 Caption 标记 |
 | `video/` | 生成的视频，**不提交**（已 gitignore） |
 | `.bin/微信推送配置.md` | Server酱 配置与排查步骤 |
 | `错题本.md` | 复习说错的句子，`- Day N 第 M 句：备注`；生成时前 8 条放进"错题重测"。只在本地（已 gitignore），学习者自己维护，生成提示词只读不改 |
