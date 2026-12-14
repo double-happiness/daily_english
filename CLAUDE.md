@@ -20,6 +20,8 @@
 | `.bin/generate.sh` | 每日生成 → 校验天数和句数 → 生成音频 → 只提交当天文件和音频 → 推送 → 发微信 |
 | `.bin/prompt.md` | 生成用提示词（占位符 `{{DATE}}` `{{DIR}}` `{{DAY}}` `{{DAY_TYPE}}` `{{CYCLE_DAYS}}`，由脚本替换） |
 | `.bin/make_audio.py` | 读每日文件里的句子和（Day X 第 Y 句）复习引用，生成整段音频并写入"今日音频"小节 |
+| `.bin/make_video.py` | 把每日音频做成带同步字幕的视频（1280x720、约 3–6 MB），输出到 `video/Day NN 主题.mp4`，方便自己上传 B站；字幕时间轴来自 make_audio.py 片段里的 Caption 标记 |
+| `video/` | 生成的视频，**不提交**（已 gitignore） |
 | `.bin/微信推送配置.md` | Server酱 配置与排查步骤 |
 | `错题本.md` | 复习说错的句子，`- Day N 第 M 句：备注`；生成时前 8 条放进"错题重测"。只在本地（已 gitignore），学习者自己维护，生成提示词只读不改 |
 | `.logs/` | 运行日志、`<日期>.wechat-sent`（微信已发）、`<日期>.notified`（当天弹过的通知）、`<日期>.last-attempt` / `<日期>.audio-last-attempt`（上次开始生成文件 / 音频的时间）标记（已 gitignore） |
@@ -47,6 +49,9 @@ LEARN_DIR=<目录> TARGET_DATE=2026-12-01 NO_NOTIFY=1 PMSET_BIN=<假脚本> bash
 MAX_ATTEMPTS=99 bash .bin/generate.sh
 MAX_AUDIO_ATTEMPTS=99 bash .bin/generate.sh
 
+# 生成带字幕的视频（可以一次传多个文件），输出到 video/
+~/.local/share/daily_english/venv/bin/python .bin/make_video.py <每日文件>...
+
 # 单独给某一天生成或重做音频（会更新该文件的"今日音频"小节，之后需要自己提交）
 ~/.local/share/daily_english/venv/bin/python .bin/make_audio.py <每日文件>
 
@@ -69,11 +74,14 @@ launchctl list | grep dev-english-daily
 brew install ffmpeg
 python3 -m venv ~/.local/share/daily_english/venv
 ~/.local/share/daily_english/venv/bin/pip install edge-tts
+# 只有做视频（make_video.py）才需要
+~/.local/share/daily_english/venv/bin/pip install pillow
 ```
 
 - 声音：美式 en-US-AvaNeural / en-US-AndrewNeural 按天交替做跟读示范；Day 29 起加印度口音 en-IN-NeerjaNeural / en-IN-PrabhatNeural；中文提示用 zh-CN-XiaoxiaoNeural。在 `make_audio.py` 顶部常量里改。
 - edge-tts 走的是微软 Edge"大声朗读"的在线服务，免费、不要 key，但不是官方 API，偶尔会断连或限流：脚本每句重试 4 次，整体失败时 generate.sh 每 10 分钟重试、最多 6 次，之后当天只推文字。
 - 单句音频缓存在 `~/.cache/daily_english/tts`，复习旧句子时直接复用；可以随时删。
+- 视频字幕用 Pillow 画成图片再拼接：Homebrew 的 ffmpeg 没有 libass / drawtext，不能直接烧字幕。字体用系统自带的 Hiragino Sans GB（中文）和 Helvetica Neue（英文），英文 48 px、中文 34 px，一屏放不下时自动缩小
 - 朗读时会把 K8s 读成 Kubernetes、1:1 读成 one-on-one，见 `make_audio.py` 的 `ENGLISH_SPOKEN_FORMS`。
 
 ## 编码与内容约定
