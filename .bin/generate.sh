@@ -8,16 +8,28 @@
 #   - 电脑处于"半醒"（DarkWake，合盖睡眠期间系统短暂醒来做后台维护）：什么都不做，等真正开机再说
 # 同一条桌面通知每天只弹一次，重试时遇到同样的问题不会反复打扰。
 # 只提交当天新生成的文件，不碰工作区里其他未提交的改动；不 force push。
-# 推送成功后把当天 20 句发到微信（Server酱），每天只发一次；sendkey 放在 ~/.config/daily_english/serverchan_key，没配就跳过。
+# 推送成功后把当天文件发到微信（Server酱），每天只发一次；sendkey 放在 ~/.config/daily_english/serverchan_key，没配就跳过。
+# 生成文件后用 make_audio.py 生成跟读、背诵两段音频（audio/ 下），和当天文件一起提交，微信里能点开链接直接听：
+#   - 音频失败不挡文字：文件照常提交推送，音频隔 AUDIO_RETRY_INTERVAL_SECONDS（默认 10 分钟）重试，最多 MAX_AUDIO_ATTEMPTS（默认 6）次，
+#     成功后单独提交补上；微信等音频补上（或重试用完）再发，这样每天只收一条、带音频链接
+#   - 没装音频依赖（AUDIO_PYTHON 不存在）时跳过音频，只发文字
 # claude -p 超过 GENERATE_TIMEOUT_SECONDS（默认 20 分钟）没结束就终止：生成途中系统睡眠会让 API 连接挂死，进程永远等不到响应。
 # 测试时可以用环境变量覆盖：LEARN_DIR=<目录> TARGET_DATE=<YYYY-MM-DD> NO_NOTIFY=1（同时关闭微信推送）
 #   CLAUDE_BIN=<假的 claude 脚本> GENERATE_TIMEOUT_SECONDS=<秒> MAX_ATTEMPTS=<次数>
 #   PMSET_BIN=<假的 pmset 脚本>（模拟半醒 / 完全唤醒） RETRY_INTERVAL_SECONDS=<秒>
+#   NO_AUDIO=1（不生成音频） AUDIO_PYTHON=<python> AUDIO_TIMEOUT_SECONDS=<秒> MAX_AUDIO_ATTEMPTS=<次数> AUDIO_RETRY_INTERVAL_SECONDS=<秒>
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LEARN_DIR="${LEARN_DIR:-$HOME/研发英语}"
 TARGET_DATE="${TARGET_DATE:-$(date +%F)}"
-PROMPT_FILE="$HOME/研发英语/.bin/prompt.md"
+PROMPT_FILE="${PROMPT_FILE:-$SCRIPT_DIR/prompt.md}"
+AUDIO_SCRIPT="$SCRIPT_DIR/make_audio.py"
+# 音频依赖（edge-tts）装在仓库外的 venv 里，见 CLAUDE.md「音频依赖」
+AUDIO_PYTHON="${AUDIO_PYTHON:-$HOME/.local/share/daily_english/venv/bin/python}"
+AUDIO_TIMEOUT_SECONDS="${AUDIO_TIMEOUT_SECONDS:-900}"
+MAX_AUDIO_ATTEMPTS="${MAX_AUDIO_ATTEMPTS:-6}"
+AUDIO_RETRY_INTERVAL_SECONDS="${AUDIO_RETRY_INTERVAL_SECONDS:-600}"
 CLAUDE_BIN="${CLAUDE_BIN:-$HOME/.local/bin/claude}"
 GENERATE_TIMEOUT_SECONDS="${GENERATE_TIMEOUT_SECONDS:-1200}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-6}"
@@ -32,6 +44,8 @@ SENDKEY_FILE="${SENDKEY_FILE:-$HOME/.config/daily_english/serverchan_key}"
 WECHAT_MARK="$LOG_DIR/$TARGET_DATE.wechat-sent"
 NOTIFIED_FILE="$LOG_DIR/$TARGET_DATE.notified"
 LAST_ATTEMPT_FILE="$LOG_DIR/$TARGET_DATE.last-attempt" # 上次开始生成的时间（epoch 秒）
+AUDIO_LAST_ATTEMPT_FILE="$LOG_DIR/$TARGET_DATE.audio-last-attempt" # 上次开始生成音频的时间（epoch 秒）
+AUDIO_SECTION_HEADING="## 今日音频"
 
 mkdir -p "$LOG_DIR"
 
@@ -80,13 +94,129 @@ run_with_timeout() {
   return "$status"
 }
 
-# 当天文件如果还没进版本库，校验通过后单独提交（只 add 这一个文件）
-commit_todays_file() {
-  local file="$1" name day topic level count
+# 当天的两段音频（相对 LEARN_DIR），命名规则和 make_audio.py 一致：audio/<日期>_DayNN_shadow.mp3、_recall.mp3
+audio_files_of() {
+  local prefix
+  prefix="$(sed -E 's/^([0-9-]+_Day[0-9]+)_.*$/\1/' <<<"$(basename "$1")")"
+  printf 'audio/%s_shadow.mp3\naudio/%s_recall.mp3\n' "$prefix" "$prefix"
+}
+
+# 本地音频已就绪：两段音频都在，当天文件里也写好了"今日音频"小节
+audio_ready() {
+  local path
+  grep -qxF "$AUDIO_SECTION_HEADING" "$1" || return 1
+  for path in $(audio_files_of "$1"); do
+    [[ -s "$path" ]] || return 1
+  done
+}
+
+# 两段音频都已在远端分支里（按上次 fetch / push 记下的远端引用判断，不联网）
+audio_in_remote() {
+  local path
+  for path in $(audio_files_of "$1"); do
+    git cat-file -e "$REMOTE/$BRANCH:$path" 2>/dev/null || return 1
+  done
+}
+
+audio_attempts() {
+  if [[ -f "$LOG_FILE" ]]; then
+    grep -c '] start audio for ' "$LOG_FILE" || true
+  else
+    echo 0
+  fi
+}
+
+# 今天的音频已经了结：关了音频、没装依赖、已推到远端，或重试次数用完。
+# 了结之后才发微信、才算当天完成。不写日志，每 5 分钟的检查靠它快速判断
+audio_settled() {
+  [[ "${NO_AUDIO:-0}" == "1" ]] && return 0
+  [[ -x "$AUDIO_PYTHON" ]] || return 0
+  audio_in_remote "$1" && return 0
+  (($(audio_attempts) >= MAX_AUDIO_ATTEMPTS))
+}
+
+# 生成当天音频并写入"今日音频"小节。
+# 返回 0：音频已就绪，或今天不再做音频（关闭 / 没装依赖 / 重试用完）；返回 1：这次没做成，稍后重试
+ensure_audio() {
+  local file="$1" name attempts last_attempt status=0
   name="$(basename "$file")"
 
+  [[ "${NO_AUDIO:-0}" == "1" ]] && return 0
+  audio_ready "$file" && return 0
+  if [[ ! -x "$AUDIO_PYTHON" ]]; then
+    log "warn: audio python not found ($AUDIO_PYTHON), skip audio"
+    notify "没装音频依赖，今天只推送文字；安装方法见仓库 CLAUDE.md「音频依赖」"
+    return 0
+  fi
+
+  attempts="$(audio_attempts)"
+  if ((attempts >= MAX_AUDIO_ATTEMPTS)); then
+    return 0
+  fi
+  # 失败后隔 AUDIO_RETRY_INTERVAL_SECONDS 再试，避免语音服务限流时每 5 分钟就请求一次
+  if [[ -f "$AUDIO_LAST_ATTEMPT_FILE" ]]; then
+    last_attempt="$(<"$AUDIO_LAST_ATTEMPT_FILE")"
+    if [[ "$last_attempt" =~ ^[0-9]+$ ]] && (($(date +%s) - last_attempt < AUDIO_RETRY_INTERVAL_SECONDS)); then
+      return 1
+    fi
+  fi
+
+  log "start audio for $name"
+  date +%s >"$AUDIO_LAST_ATTEMPT_FILE"
+  run_with_timeout "$AUDIO_TIMEOUT_SECONDS" "$AUDIO_PYTHON" "$AUDIO_SCRIPT" "$LEARN_DIR/$name" \
+    >>"$LOG_FILE" 2>&1 || status=$?
+  if [[ "$status" == "0" ]] && audio_ready "$file"; then
+    log "audio generated: $(audio_files_of "$file" | tr '\n' ' ')"
+    return 0
+  fi
+
+  if [[ "$status" == "124" ]]; then
+    # 超时多半是途中系统睡眠：删掉上次尝试时间，醒着时下一次检查马上重试
+    rm -f "$AUDIO_LAST_ATTEMPT_FILE"
+  fi
+  attempts=$((attempts + 1))
+  if ((attempts >= MAX_AUDIO_ATTEMPTS)); then
+    # 不再自动重试了：清掉上次尝试时间，手动调大 MAX_AUDIO_ATTEMPTS 重跑时不用再等间隔
+    rm -f "$AUDIO_LAST_ATTEMPT_FILE"
+    log "error: 音频生成失败（退出码 ${status}），已尝试 ${attempts} 次，今天不再自动重试"
+    notify "音频生成失败 ${attempts} 次，今天只推送文字；手动重试：MAX_AUDIO_ATTEMPTS=99 bash .bin/generate.sh"
+  else
+    log "error: 音频生成失败（退出码 ${status}），稍后自动重试"
+    notify "音频生成失败，文字照常推送，音频稍后自动重试"
+  fi
+  return 1
+}
+
+# 当天文件如果还没进版本库，校验通过后单独提交（只 add 这个文件和当天的音频）；
+# 文件已经提交过、音频是后来补上的，就把音频和更新了"今日音频"小节的文件再单独提交一次
+commit_todays_file() {
+  local file="$1" name day topic level count path audio_line=""
+  local audio_paths=()
+  name="$(basename "$file")"
+  # 文件名形如 2026-11-24_Day02_站会入门.md
+  day="$(sed -E 's/^[0-9-]+_Day([0-9]+)_.*$/\1/' <<<"$name")"
+  topic="$(sed -E 's/^[0-9-]+_Day[0-9]+_(.*)\.md$/\1/' <<<"$name")"
+  if audio_ready "$file"; then
+    for path in $(audio_files_of "$file"); do
+      audio_paths+=("$path")
+    done
+  fi
+
   if git ls-files --error-unmatch -- "$name" >/dev/null 2>&1; then
-    return 0 # 已经提交过
+    if ((${#audio_paths[@]} > 0)) && [[ -n "$(git status --porcelain -- "$name" "${audio_paths[@]}")" ]]; then
+      git add -- "$name" "${audio_paths[@]}"
+      git commit -q -F - <<EOF
+docs(day$day): 补 Day $day 跟读和背诵音频
+
+- 音频：${audio_paths[*]}
+- $name 顶部加"今日音频"小节，句子本身未改
+- 由 .bin/generate.sh 在音频重试成功后自动提交
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+EOF
+      log "committed: $(git log -1 --format='%h %s')"
+    fi
+    return 0
   fi
 
   count="$(sentence_count "$file")"
@@ -94,17 +224,20 @@ commit_todays_file() {
     fail "$name 有 $count 句，不是 20 句，未提交，请检查后手动提交"
   fi
 
-  # 文件名形如 2026-11-24_Day02_站会入门.md
-  day="$(sed -E 's/^[0-9-]+_Day([0-9]+)_.*$/\1/' <<<"$name")"
-  topic="$(sed -E 's/^[0-9-]+_Day[0-9]+_(.*)\.md$/\1/' <<<"$name")"
   level="$(grep -m1 -oE 'L[0-9]+ [^*（]+' "$file" || echo '未标注')"
+  if ((${#audio_paths[@]} > 0)); then
+    audio_line="- 音频：${audio_paths[*]}"
+  else
+    audio_line="- 音频：这次没生成，稍后自动重试并单独提交"
+  fi
 
-  git add -- "$name"
+  git add -- "$name" ${audio_paths[@]+"${audio_paths[@]}"}
   git commit -q -F - <<EOF
 docs(day$day): 新增 Day $day $topic 20 句
 
 - $(head -n 1 "$file" | sed -E 's/^# //')
 - 难度：$level
+$audio_line
 - 由 .bin/generate.sh 每日自动生成，已校验恰好 20 句
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -197,9 +330,13 @@ sync_to_remote() {
     return 2
   fi
 
+  ensure_audio "$file" || true
   commit_todays_file "$file"
   if push_if_ahead; then
-    send_wechat "$file" || true
+    # 等音频了结（已推送或今天不再做）再发微信：每天只发一条，并且带上音频链接
+    if audio_settled "$file"; then
+      send_wechat "$file" || true
+    fi
     return 0
   fi
   notify "$name 已生成并提交，推送失败（可能是网络问题），稍后自动重试"
@@ -207,12 +344,13 @@ sync_to_remote() {
 }
 
 # 当天已全部完成：文件已在远端分支里（按上次 fetch / push 记下的远端引用判断，不联网），
-# 微信也已发过或不需要发。每 5 分钟的检查靠它直接退出。
+# 音频已了结，微信也已发过或不需要发。每 5 分钟的检查靠它直接退出。
 already_done() {
   local name
   name="$(basename "$1")"
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
   git cat-file -e "$REMOTE/$BRANCH:$name" 2>/dev/null || return 1
+  audio_settled "$1" || return 1
   [[ "${NO_NOTIFY:-0}" == "1" || -f "$WECHAT_MARK" || -z "$(read_sendkey)" ]]
 }
 
