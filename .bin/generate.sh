@@ -9,7 +9,7 @@
 # 同一条桌面通知每天只弹一次，重试时遇到同样的问题不会反复打扰。
 # 只提交当天新生成的文件，不碰工作区里其他未提交的改动；不 force push。
 # 推送成功后把当天文件发到微信（Server酱），每天只发一次；sendkey 放在 ~/.config/daily_english/serverchan_key，没配就跳过。
-# 生成文件后用 make_audio.py 生成跟读、背诵两段音频（audio/ 下），和当天文件一起提交，微信里能点开链接直接听：
+# 生成文件后用 make_audio.py 生成一整段音频（先跟读、后背诵，audio/ 下），和当天文件一起提交；文件顶部有播放按钮，微信里也能点开直接听：
 #   - 音频失败不挡文字：文件照常提交推送，音频隔 AUDIO_RETRY_INTERVAL_SECONDS（默认 10 分钟）重试，最多 MAX_AUDIO_ATTEMPTS（默认 6）次，
 #     成功后单独提交补上；微信等音频补上（或重试用完）再发，这样每天只收一条、带音频链接
 #   - 没装音频依赖（AUDIO_PYTHON 不存在）时跳过音频，只发文字
@@ -136,14 +136,14 @@ run_with_timeout() {
   return "$status"
 }
 
-# 当天的两段音频（相对 LEARN_DIR），命名规则和 make_audio.py 一致：audio/<日期>_DayNN_shadow.mp3、_recall.mp3
+# 当天的音频（相对 LEARN_DIR），命名规则和 make_audio.py 一致：audio/<日期>_DayNN.mp3（先跟读、后背诵的一整段）
 audio_files_of() {
   local prefix
   prefix="$(sed -E 's/^([0-9-]+_Day[0-9]+)_.*$/\1/' <<<"$(basename "$1")")"
-  printf 'audio/%s_shadow.mp3\naudio/%s_recall.mp3\n' "$prefix" "$prefix"
+  printf 'audio/%s.mp3\n' "$prefix"
 }
 
-# 本地音频已就绪：两段音频都在，当天文件里也写好了"今日音频"小节
+# 本地音频已就绪：音频文件在，当天文件里也写好了"今日音频"小节
 audio_ready() {
   local path
   grep -qxF "$AUDIO_SECTION_HEADING" "$1" || return 1
@@ -152,7 +152,7 @@ audio_ready() {
   done
 }
 
-# 两段音频都已在远端分支里（按上次 fetch / push 记下的远端引用判断，不联网）
+# 音频已在远端分支里（按上次 fetch / push 记下的远端引用判断，不联网）
 audio_in_remote() {
   local path
   for path in $(audio_files_of "$1"); do

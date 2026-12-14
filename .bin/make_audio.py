@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""为一份每日学习文件生成"跟读"和"背诵"两段音频，并在文件里写入"今日音频"小节。
+"""为一份每日学习文件生成一整段音频（先跟读、后背诵），并在文件里写入带播放按钮的"今日音频"小节。
 
 用法：make_audio.py <每日文件路径>
 
-- 跟读（shadow）：今日新句每句先慢速、再正常速度，每遍后面留出跟读的停顿；然后是复习句
-  （正常速度读一遍）；Day 29 起最后再附一段印度口音朗读，用来适应阿联酋职场里常见的口音。
-  复习日没有新句，复习句按新句的方式跟读。
-- 背诵（recall）：先读中文，留出说英文的时间，再读英文答案。覆盖今日新句和复习句。
+- 跟读：今日新句每句先慢速、再正常速度，每遍后面留出跟读的停顿；然后是复习句（正常速度读一遍）；
+  Day 29 起再附一段印度口音朗读，用来适应阿联酋职场里常见的口音。复习日没有新句，复习句按新句的方式跟读。
+- 背诵：先读中文，留出说英文的时间，再读英文答案。覆盖今日新句和复习句。
+- 两部分拼成一个 mp3（audio/<日期>_DayNN.mp3），文件顶部的播放按钮从头播到尾，另给一个 #t= 链接直接跳到背诵。
 - 句子来源：今日文件里的 `### N. 英文` 标题，标题后第一行非空行是中文翻译；
   复习句按文件里的 `（Day X 第 Y 句）` 引用，回到 Day X 的文件里找原句，不靠模型抄写。
 - 语音用 edge-tts（微软神经网络语音）。单句音频缓存在 ~/.cache/daily_english/tts，
   重试和以后复习同一句时直接复用，不重复请求。
-- 用 ffmpeg 拼接成单声道 mp3（VBR，停顿几乎不占体积），写到学习目录的 audio/ 下。
+- 用 ffmpeg 拼接成单声道 mp3（VBR，停顿几乎不占体积）。
 
 退出码：0 成功；1 参数或文件内容有问题；2 语音合成失败；3 缺少 ffmpeg / ffprobe 或拼接失败。
 """
@@ -52,6 +52,7 @@ CACHE_DIR = (
     / "tts"
 )
 AUDIO_SECTION_HEADING = "## 今日音频"
+PLAY_BUTTON_PATH = "assets/play-button.svg"
 REMOTE_BRANCH = "main"
 
 DAY_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_Day(\d+)_.+\.md$")
@@ -422,7 +423,7 @@ async def build_shadow_track(
                 Silence(1.2),
             ]
 
-    segments += [Silence(0.5), await speaker.say("今天的跟读结束。", CHINESE_VOICE)]
+    segments += [Silence(0.5), await speaker.say("跟读结束，下面是背诵。", CHINESE_VOICE)]
     return segments
 
 
@@ -431,9 +432,7 @@ async def build_recall_track(
 ) -> list[Segment]:
     voice = US_VOICES[day % 2]
     segments: list[Segment] = [
-        await speaker.say(
-            f"Day {day}，背诵。先听中文，在停顿里说出英文，再听答案。", CHINESE_VOICE
-        ),
+        await speaker.say("背诵。先听中文，在停顿里说出英文，再听答案。", CHINESE_VOICE),
         Silence(1.0),
     ]
     for sentence in sentences:
@@ -449,13 +448,21 @@ async def build_recall_track(
             answer,
             Silence(1.5),
         ]
-    segments += [Silence(0.5), await speaker.say("今天的背诵结束。", CHINESE_VOICE)]
+    segments += [Silence(0.5), await speaker.say("今天的练习结束。", CHINESE_VOICE)]
     return segments
 
 
-def audio_url_base(learn_dir: Path) -> str:
-    """音频链接用 GitHub raw 地址，这样微信推送里也能直接点开播放；拿不到远端时退回相对路径。"""
-    override = os.environ.get("AUDIO_URL_BASE")
+def segments_seconds(segments: list[Segment], tools: AudioTools) -> float:
+    """片段总时长，用来算"背诵"在整段音频里从第几秒开始。静音和 AudioTools.silence 一样按 0.1 秒取整。"""
+    return sum(
+        round(segment.seconds, 1) if isinstance(segment, Silence) else tools.duration(segment)
+        for segment in segments
+    )
+
+
+def repo_raw_root(learn_dir: Path) -> str:
+    """仓库文件的 GitHub raw 根地址，微信推送里也能直接点开；拿不到远端时返回空串，用相对路径。"""
+    override = os.environ.get("RAW_URL_BASE")
     if override:
         return override.rstrip("/")
     try:
@@ -466,11 +473,15 @@ def audio_url_base(learn_dir: Path) -> str:
             check=True,
         ).stdout.strip()
     except (subprocess.CalledProcessError, FileNotFoundError):
-        return "audio"
+        return ""
     match = re.search(r"github\.com[:/]([^/]+)/(.+?)(?:\.git)?$", remote)
     if not match:
-        return "audio"
-    return f"https://raw.githubusercontent.com/{match.group(1)}/{match.group(2)}/{REMOTE_BRANCH}/audio"
+        return ""
+    return f"https://raw.githubusercontent.com/{match.group(1)}/{match.group(2)}/{REMOTE_BRANCH}"
+
+
+def repo_url(root: str, relative_path: str) -> str:
+    return f"{root}/{relative_path}" if root else relative_path
 
 
 def minutes_label(seconds: float) -> str:
@@ -478,21 +489,21 @@ def minutes_label(seconds: float) -> str:
 
 
 def render_audio_section(
-    url_base: str,
-    shadow_name: str,
-    recall_name: str,
-    shadow_seconds: float,
-    recall_seconds: float,
-    with_accent: bool,
+    root: str, audio_name: str, total_seconds: float, recall_start_seconds: float, with_accent: bool
 ) -> list[str]:
-    accent_note = "最后附一段印度口音朗读，只听不跟。" if with_accent else ""
+    """播放按钮（SVG 图片链接到整段 mp3）+ 一句用法 + 跳到背诵的链接（#t= 媒体片段，浏览器不支持时从头播放）。"""
+    audio_url = repo_url(root, f"audio/{audio_name}")
+    button_url = repo_url(root, PLAY_BUTTON_PATH)
+    jump_seconds = max(0, int(recall_start_seconds))
+    accent_note = "跟读之后有一段印度口音朗读，只听不跟。" if with_accent else ""
     return [
         AUDIO_SECTION_HEADING,
         "",
-        f"- [跟读（{minutes_label(shadow_seconds)}）]({url_base}/{shadow_name})："
-        f"每句先慢速、再正常速度，停顿时大声跟着说，跟 3 遍。{accent_note}",
-        f"- [背诵（{minutes_label(recall_seconds)}）]({url_base}/{recall_name})："
-        "先听中文，在停顿里说出英文，再听答案。学完听一遍，睡前再听一遍。",
+        f"[![▶ 播放今日音频（{minutes_label(total_seconds)}）]({button_url})]({audio_url})",
+        "",
+        f"全程{minutes_label(total_seconds)}：先**跟读**，每句先慢速、再正常速度，停顿时大声跟着说；{accent_note}"
+        "再**背诵**，先听中文，在停顿里说出英文，再听答案。"
+        f"睡前只想听背诵：[从背诵开始（第 {jump_seconds // 60} 分 {jump_seconds % 60} 秒）]({audio_url}#t={jump_seconds})",
         "",
     ]
 
@@ -521,12 +532,11 @@ def upsert_audio_section(md_path: Path, section: list[str]) -> None:
     partial.replace(md_path)
 
 
-def audio_names(md_path: Path) -> tuple[str, str]:
+def audio_name(md_path: Path) -> str:
     match = DAY_FILE_RE.match(md_path.name)
     if not match:
         raise SourceError(f"文件名不是 日期_DayNN_主题.md 格式：{md_path.name}")
-    prefix = f"{match.group(1)}_Day{match.group(2)}"
-    return f"{prefix}_shadow.mp3", f"{prefix}_recall.mp3"
+    return f"{match.group(1)}_Day{match.group(2)}.mp3"
 
 
 async def make_audio(md_path: Path) -> list[Path]:
@@ -554,23 +564,23 @@ async def make_audio(md_path: Path) -> list[Path]:
     recall_segments = await build_recall_track(
         speaker, day, new_sentences + review_sentences, tools
     )
+    # 跟读和背诵拼成一整段，一个按钮从头播到尾；中间留 1.5 秒
+    gap = [Silence(1.5)]
+    recall_start = segments_seconds(shadow_segments + gap, tools)
 
-    shadow_name, recall_name = audio_names(md_path)
-    audio_dir = learn_dir / "audio"
-    shadow_path, recall_path = audio_dir / shadow_name, audio_dir / recall_name
-    tools.concat(shadow_segments, shadow_path, f"Day {day:02d} 跟读")
-    tools.concat(recall_segments, recall_path, f"Day {day:02d} 背诵")
+    name = audio_name(md_path)
+    output = learn_dir / "audio" / name
+    tools.concat(shadow_segments + gap + recall_segments, output, f"Day {day:02d} 跟读 + 背诵")
 
     section = render_audio_section(
-        audio_url_base(learn_dir),
-        shadow_name,
-        recall_name,
-        tools.duration(shadow_path),
-        tools.duration(recall_path),
+        repo_raw_root(learn_dir),
+        name,
+        tools.duration(output),
+        recall_start,
         with_accent=bool(new_sentences) and day >= ACCENT_START_DAY,
     )
     upsert_audio_section(md_path, section)
-    return [shadow_path, recall_path]
+    return [output]
 
 
 def main(argv: list[str]) -> int:

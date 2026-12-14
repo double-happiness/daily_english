@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="236" height="52" viewBox="0 0 236 52" role="img" aria-label="播放今日音频">
+  <title>播放今日音频</title>
+  <rect x="1" y="1" width="234" height="50" rx="25" fill="#1f883d"/>
+  <circle cx="27" cy="26" r="15" fill="#ffffff"/>
+  <path d="M22.5 18.5 L35 26 L22.5 33.5 Z" fill="#1f883d"/>
+  <text x="54" y="33" fill="#ffffff" font-size="19" font-weight="600"
+        font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">播放今日音频</text>
+</svg>
